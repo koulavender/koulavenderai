@@ -1,0 +1,1830 @@
+/**
+ * ============================================================================
+ * KOULAVENDERAI - COMPLETE AI CHAT APPLICATION
+ * ============================================================================
+ * A full-stack AI chat application similar to ChatGPT/Google Gemini
+ * Built with: React + Node.js + TypeScript + OpenAI API + SQLite
+ * ============================================================================
+ */
+
+// ============================================================================
+// PART 1: BACKEND CONFIGURATION & SETUP
+// ============================================================================
+
+/**
+ * server/package.json
+ */
+const SERVER_PACKAGE_JSON = {
+  name: "koulavenderai-server",
+  version: "1.0.0",
+  description: "KoulavenderAI Backend",
+  main: "dist/index.js",
+  type: "module",
+  scripts: {
+    dev: "tsx watch src/index.ts",
+    build: "tsc",
+    start: "node dist/index.js",
+  },
+  dependencies: {
+    express: "^4.18.2",
+    cors: "^2.8.5",
+    dotenv: "^16.3.1",
+    jsonwebtoken: "^9.1.0",
+    bcryptjs: "^2.4.3",
+    openai: "^4.14.0",
+    sqlite3: "^5.1.6",
+    uuid: "^9.0.0",
+  },
+  devDependencies: {
+    typescript: "^5.2.2",
+    tsx: "^3.14.0",
+    "@types/express": "^4.17.20",
+    "@types/node": "^20.5.1",
+    "@types/jsonwebtoken": "^9.0.4",
+    "@types/bcryptjs": "^2.4.4",
+  },
+};
+
+/**
+ * server/tsconfig.json
+ */
+const SERVER_TSCONFIG = {
+  compilerOptions: {
+    target: "ES2020",
+    module: "ES2020",
+    lib: ["ES2020"],
+    outDir: "./dist",
+    rootDir: "./src",
+    strict: true,
+    esModuleInterop: true,
+    skipLibCheck: true,
+    forceConsistentCasingInFileNames: true,
+    resolveJsonModule: true,
+    declaration: true,
+    declarationMap: true,
+    sourceMap: true,
+  },
+  include: ["src"],
+  exclude: ["node_modules"],
+};
+
+/**
+ * server/.env.example
+ */
+const SERVER_ENV_EXAMPLE = `
+OPENAI_API_KEY=your_openai_api_key_here
+JWT_SECRET=your_random_jwt_secret_here
+PORT=5000
+NODE_ENV=development
+`;
+
+// ============================================================================
+// PART 2: BACKEND TYPES
+// ============================================================================
+
+/**
+ * server/src/types.ts
+ */
+interface User {
+  id: string;
+  username: string;
+  email: string;
+  password: string;
+  createdAt: Date;
+}
+
+interface Conversation {
+  id: string;
+  userId: string;
+  title: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface Message {
+  id: string;
+  conversationId: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: Date;
+}
+
+interface JWTPayload {
+  id: string;
+  email: string;
+}
+
+interface ChatRequest {
+  conversationId: string;
+  message: string;
+}
+
+interface ChatResponse {
+  id: string;
+  conversationId: string;
+  userMessage: Message;
+  assistantMessage: Message;
+}
+
+// ============================================================================
+// PART 3: BACKEND SERVICES
+// ============================================================================
+
+/**
+ * server/src/services/database.ts
+ */
+import sqlite3 from "sqlite3";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DB_PATH = path.join(__dirname, "../../data/chat.db");
+
+let db: sqlite3.Database;
+
+export function getDatabase(): sqlite3.Database {
+  if (!db) {
+    db = new sqlite3.Database(DB_PATH);
+  }
+  return db;
+}
+
+export function initializeDatabase(): void {
+  const db = getDatabase();
+
+  db.serialize(() => {
+    // Users table
+    db.run(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    // Conversations table
+    db.run(`
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id)
+      )
+    `);
+
+    // Messages table
+    db.run(`
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id)
+      )
+    `);
+  });
+}
+
+export function runAsync(sql: string, params: any[] = []): Promise<void> {
+  return new Promise((resolve, reject) => {
+    getDatabase().run(sql, params, function (err) {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+export function getAsync<T>(
+  sql: string,
+  params: any[] = []
+): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    getDatabase().get(sql, params, (err, row) => {
+      if (err) reject(err);
+      else resolve(row as T);
+    });
+  });
+}
+
+export function allAsync<T>(sql: string, params: any[] = []): Promise<T[]> {
+  return new Promise((resolve, reject) => {
+    getDatabase().all(sql, params, (err, rows) => {
+      if (err) reject(err);
+      else resolve((rows || []) as T[]);
+    });
+  });
+}
+
+/**
+ * server/src/services/openai.ts
+ */
+import { OpenAI } from "openai";
+
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+});
+
+export async function generateChatResponse(
+  messages: Array<{ role: "user" | "assistant"; content: string }>
+): Promise<string> {
+  try {
+    const response = await openai.chat.completions.create({
+      model: "gpt-3.5-turbo",
+      messages: messages as any,
+      max_tokens: 1000,
+      temperature: 0.7,
+    });
+
+    const content = response.choices[0]?.message?.content;
+    if (!content) {
+      throw new Error("No response from OpenAI");
+    }
+
+    return content;
+  } catch (error) {
+    console.error("OpenAI API error:", error);
+    throw error;
+  }
+}
+
+// ============================================================================
+// PART 4: BACKEND MIDDLEWARE
+// ============================================================================
+
+/**
+ * server/src/middleware/auth.ts
+ */
+import { Request, Response, NextFunction } from "express";
+import jwt from "jsonwebtoken";
+
+export interface AuthRequest extends Request {
+  userId?: string;
+}
+
+export function authMiddleware(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  const token = req.headers.authorization?.split(" ")[1];
+
+  if (!token) {
+    res.status(401).json({ error: "No token provided" });
+    return;
+  }
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || "secret") as {
+      id: string;
+    };
+    req.userId = decoded.id;
+    next();
+  } catch (error) {
+    res.status(401).json({ error: "Invalid token" });
+  }
+}
+
+// ============================================================================
+// PART 5: BACKEND CONTROLLERS
+// ============================================================================
+
+/**
+ * server/src/controllers/authController.ts
+ */
+import { v4 as uuidv4 } from "uuid";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import { runAsync, getAsync } from "../services/database.js";
+
+interface UserRow {
+  id: string;
+  username: string;
+  email: string;
+  password: string;
+  created_at: string;
+}
+
+export async function register(req: any, res: Response): Promise<void> {
+  const { username, email, password } = req.body;
+
+  if (!username || !email || !password) {
+    res.status(400).json({ error: "Missing required fields" });
+    return;
+  }
+
+  try {
+    const existingUser = await getAsync<UserRow>(
+      "SELECT * FROM users WHERE email = ? OR username = ?",
+      [email, username]
+    );
+
+    if (existingUser) {
+      res.status(400).json({ error: "User already exists" });
+      return;
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const userId = uuidv4();
+
+    await runAsync(
+      "INSERT INTO users (id, username, email, password) VALUES (?, ?, ?, ?)",
+      [userId, username, email, hashedPassword]
+    );
+
+    const token = jwt.sign(
+      { id: userId, email },
+      process.env.JWT_SECRET || "secret",
+      {
+        expiresIn: "7d",
+      }
+    );
+
+    res
+      .status(201)
+      .json({ token, user: { id: userId, username, email } });
+  } catch (error) {
+    console.error("Registration error:", error);
+    res.status(500).json({ error: "Registration failed" });
+  }
+}
+
+export async function login(req: any, res: Response): Promise<void> {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    res.status(400).json({ error: "Missing email or password" });
+    return;
+  }
+
+  try {
+    const user = await getAsync<UserRow>(
+      "SELECT * FROM users WHERE email = ?",
+      [email]
+    );
+
+    if (!user) {
+      res.status(401).json({ error: "Invalid credentials" });
+      return;
+    }
+
+    const passwordMatch = await bcrypt.compare(password, user.password);
+
+    if (!passwordMatch) {
+      res.status(401).json({ error: "Invalid credentials" });
+      return;
+    }
+
+    const token = jwt.sign(
+      { id: user.id, email: user.email },
+      process.env.JWT_SECRET || "secret",
+      {
+        expiresIn: "7d",
+      }
+    );
+
+    res.json({
+      token,
+      user: { id: user.id, username: user.username, email: user.email },
+    });
+  } catch (error) {
+    console.error("Login error:", error);
+    res.status(500).json({ error: "Login failed" });
+  }
+}
+
+/**
+ * server/src/controllers/chatController.ts
+ */
+import { allAsync } from "../services/database.js";
+import { generateChatResponse } from "../services/openai.js";
+import { AuthRequest } from "../middleware/auth.js";
+
+interface MessageRow {
+  id: string;
+  conversation_id: string;
+  role: string;
+  content: string;
+  created_at: string;
+}
+
+interface ConversationRow {
+  id: string;
+  user_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function getConversations(
+  req: AuthRequest,
+  res: Response
+): Promise<void> {
+  try {
+    const conversations = await allAsync<ConversationRow>(
+      "SELECT * FROM conversations WHERE user_id = ? ORDER BY updated_at DESC",
+      [req.userId]
+    );
+
+    res.json(conversations);
+  } catch (error) {
+    console.error("Error fetching conversations:", error);
+    res.status(500).json({ error: "Failed to fetch conversations" });
+  }
+}
+
+export async function createConversation(
+  req: AuthRequest,
+  res: Response
+): Promise<void> {
+  try {
+    const conversationId = uuidv4();
+    const title = req.body.title || "New Conversation";
+
+    await runAsync(
+      "INSERT INTO conversations (id, user_id, title) VALUES (?, ?, ?)",
+      [conversationId, req.userId, title]
+    );
+
+    const conversation = await getAsync<ConversationRow>(
+      "SELECT * FROM conversations WHERE id = ?",
+      [conversationId]
+    );
+
+    res.status(201).json(conversation);
+  } catch (error) {
+    console.error("Error creating conversation:", error);
+    res.status(500).json({ error: "Failed to create conversation" });
+  }
+}
+
+export async function getConversationMessages(
+  req: AuthRequest,
+  res: Response
+): Promise<void> {
+  const { conversationId } = req.params;
+
+  try {
+    const conversation = await getAsync<ConversationRow>(
+      "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+      [conversationId, req.userId]
+    );
+
+    if (!conversation) {
+      res.status(404).json({ error: "Conversation not found" });
+      return;
+    }
+
+    const messages = await allAsync<MessageRow>(
+      "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
+      [conversationId]
+    );
+
+    res.json(messages);
+  } catch (error) {
+    console.error("Error fetching messages:", error);
+    res.status(500).json({ error: "Failed to fetch messages" });
+  }
+}
+
+export async function sendMessage(
+  req: AuthRequest,
+  res: Response
+): Promise<void> {
+  const { conversationId, message } = req.body;
+
+  if (!conversationId || !message) {
+    res
+      .status(400)
+      .json({ error: "Missing conversationId or message" });
+    return;
+  }
+
+  try {
+    const conversation = await getAsync<ConversationRow>(
+      "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+      [conversationId, req.userId]
+    );
+
+    if (!conversation) {
+      res.status(404).json({ error: "Conversation not found" });
+      return;
+    }
+
+    const userMessageId = uuidv4();
+    await runAsync(
+      "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, ?, ?)",
+      [userMessageId, conversationId, "user", message]
+    );
+
+    const messages = await allAsync<MessageRow>(
+      "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
+      [conversationId]
+    );
+
+    const conversationHistory = messages.map((m) => ({
+      role: m.role as "user" | "assistant",
+      content: m.content,
+    }));
+
+    const aiResponse = await generateChatResponse(conversationHistory);
+
+    const assistantMessageId = uuidv4();
+    await runAsync(
+      "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, ?, ?)",
+      [assistantMessageId, conversationId, "assistant", aiResponse]
+    );
+
+    await runAsync(
+      "UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [conversationId]
+    );
+
+    res.json({
+      userMessage: {
+        id: userMessageId,
+        role: "user",
+        content: message,
+      },
+      assistantMessage: {
+        id: assistantMessageId,
+        role: "assistant",
+        content: aiResponse,
+      },
+    });
+  } catch (error) {
+    console.error("Error sending message:", error);
+    res.status(500).json({ error: "Failed to send message" });
+  }
+}
+
+// ============================================================================
+// PART 6: BACKEND ROUTES
+// ============================================================================
+
+/**
+ * server/src/routes/auth.ts
+ */
+import express, { Router } from "express";
+import { register, login } from "../controllers/authController.js";
+
+const authRouter: Router = express.Router();
+authRouter.post("/register", register);
+authRouter.post("/login", login);
+
+/**
+ * server/src/routes/chat.ts
+ */
+import express, { Router } from "express";
+import { authMiddleware } from "../middleware/auth.js";
+import {
+  getConversations,
+  createConversation,
+  getConversationMessages,
+  sendMessage,
+} from "../controllers/chatController.js";
+
+const chatRouter: Router = express.Router();
+chatRouter.use(authMiddleware);
+chatRouter.get("/conversations", getConversations);
+chatRouter.post("/conversations", createConversation);
+chatRouter.get("/conversations/:conversationId", getConversationMessages);
+chatRouter.post("/send", sendMessage);
+
+// ============================================================================
+// PART 7: BACKEND SERVER
+// ============================================================================
+
+/**
+ * server/src/index.ts
+ */
+import express, { Express, Request, Response, NextFunction } from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import { initializeDatabase } from "./services/database.js";
+
+dotenv.config();
+
+const app: Express = express();
+const PORT = process.env.PORT || 5000;
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+
+// Error handling middleware
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  console.error(err.stack);
+  res.status(500).json({ error: "Internal server error" });
+});
+
+// Initialize database
+try {
+  initializeDatabase();
+  console.log("✅ Database initialized");
+} catch (error) {
+  console.error("❌ Database initialization failed:", error);
+  process.exit(1);
+}
+
+// Routes
+app.use("/api/auth", authRouter);
+app.use("/api/chat", chatRouter);
+
+// Health check
+app.get("/api/health", (req: Request, res: Response) => {
+  res.json({ status: "ok" });
+});
+
+// Start server
+app.listen(PORT, () => {
+  console.log(`🚀 Server running on http://localhost:${PORT}`);
+});
+
+// ============================================================================
+// PART 8: FRONTEND CONFIGURATION & SETUP
+// ============================================================================
+
+/**
+ * client/package.json
+ */
+const CLIENT_PACKAGE_JSON = {
+  name: "koulavenderai-client",
+  version: "1.0.0",
+  description: "KoulavenderAI Frontend",
+  type: "module",
+  scripts: {
+    dev: "vite",
+    build: "tsc && vite build",
+    preview: "vite preview",
+  },
+  dependencies: {
+    react: "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.16.0",
+    axios: "^1.5.0",
+  },
+  devDependencies: {
+    typescript: "^5.2.2",
+    vite: "^4.5.0",
+    "@vitejs/plugin-react": "^4.1.1",
+    "@types/react": "^18.2.28",
+    "@types/react-dom": "^18.2.13",
+    tailwindcss: "^3.3.5",
+    postcss: "^8.4.31",
+    autoprefixer: "^10.4.16",
+  },
+};
+
+/**
+ * client/tsconfig.json
+ */
+const CLIENT_TSCONFIG = {
+  compilerOptions: {
+    target: "ES2020",
+    useDefineForClassFields: true,
+    lib: ["ES2020", "DOM", "DOM.Iterable"],
+    module: "ESNext",
+    skipLibCheck: true,
+    esModuleInterop: true,
+    allowSyntheticDefaultImports: true,
+    strict: true,
+    noUnusedLocals: true,
+    noUnusedParameters: true,
+    noFallthroughCasesInSwitch: true,
+    jsx: "react-jsx",
+    resolveJsonModule: true,
+  },
+  include: ["src"],
+  references: [{ path: "./tsconfig.node.json" }],
+};
+
+/**
+ * client/vite.config.ts
+ */
+const VITE_CONFIG = `
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:5000',
+        changeOrigin: true,
+      },
+    },
+  },
+});
+`;
+
+/**
+ * client/tailwind.config.js
+ */
+const TAILWIND_CONFIG = `
+export default {
+  content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
+  theme: {
+    extend: {},
+  },
+  plugins: [],
+};
+`;
+
+/**
+ * client/postcss.config.js
+ */
+const POSTCSS_CONFIG = `
+export default {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+};
+`;
+
+/**
+ * client/index.html
+ */
+const INDEX_HTML = `
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KoulavenderAI</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+`;
+
+/**
+ * client/.env.example
+ */
+const CLIENT_ENV_EXAMPLE = `
+VITE_API_URL=http://localhost:5000/api
+`;
+
+// ============================================================================
+// PART 9: FRONTEND SOURCE CODE
+// ============================================================================
+
+/**
+ * client/src/main.tsx
+ */
+const MAIN_TSX = `
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import './index.css';
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+`;
+
+/**
+ * client/src/index.css
+ */
+const INDEX_CSS = `
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+`;
+
+/**
+ * client/src/App.tsx
+ */
+const APP_TSX = `
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import Login from './pages/Login';
+import Register from './pages/Register';
+import Chat from './pages/Chat';
+
+function App() {
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const token = localStorage.getItem('token');
+    setIsAuthenticated(!!token);
+    setLoading(false);
+  }, []);
+
+  if (loading) {
+    return <div className="flex items-center justify-center h-screen">Loading...</div>;
+  }
+
+  return (
+    <BrowserRouter>
+      <Routes>
+        <Route
+          path="/login"
+          element={isAuthenticated ? <Navigate to="/chat" /> : <Login setIsAuthenticated={setIsAuthenticated} />}
+        />
+        <Route
+          path="/register"
+          element={isAuthenticated ? <Navigate to="/chat" /> : <Register setIsAuthenticated={setIsAuthenticated} />}
+        />
+        <Route
+          path="/chat"
+          element={isAuthenticated ? <Chat setIsAuthenticated={setIsAuthenticated} /> : <Navigate to="/login" />}
+        />
+        <Route path="/" element={<Navigate to={isAuthenticated ? '/chat' : '/login'} />} />
+      </Routes>
+    </BrowserRouter>
+  );
+}
+
+export default App;
+`;
+
+/**
+ * client/src/pages/Login.tsx
+ */
+const LOGIN_PAGE = `
+import { useState } from 'react';
+import { useNavigate, Link } from 'react-router-dom';
+import axios from 'axios';
+
+interface LoginProps {
+  setIsAuthenticated: (value: boolean) => void;
+}
+
+function Login({ setIsAuthenticated }: LoginProps) {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+
+    try {
+      const response = await axios.post('/api/auth/login', { email, password });
+      localStorage.setItem('token', response.data.token);
+      setIsAuthenticated(true);
+      navigate('/chat');
+    } catch (err: any) {
+      setError(err.response?.data?.error || 'Login failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center">
+      <div className="bg-white rounded-lg shadow-xl p-8 w-full max-w-md">
+        <h1 className="text-3xl font-bold text-center mb-6 text-gray-800">KoulavenderAI</h1>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-2">Email</label>
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="your@email.com"
+              required
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-2">Password</label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="••••••••"
+              required
+            />
+          </div>
+
+          {error && <div className="text-red-500 text-sm">{error}</div>}
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 rounded-lg transition disabled:opacity-50"
+          >
+            {loading ? 'Logging in...' : 'Login'}
+          </button>
+        </form>
+
+        <p className="text-center mt-4 text-gray-600">
+          Don't have an account?{' '}
+          <Link to="/register" className="text-blue-500 hover:underline">
+            Register
+          </Link>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+export default Login;
+`;
+
+/**
+ * client/src/pages/Register.tsx
+ */
+const REGISTER_PAGE = `
+import { useState } from 'react';
+import { useNavigate, Link } from 'react-router-dom';
+import axios from 'axios';
+
+interface RegisterProps {
+  setIsAuthenticated: (value: boolean) => void;
+}
+
+function Register({ setIsAuthenticated }: RegisterProps) {
+  const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+
+    if (password !== confirmPassword) {
+      setError('Passwords do not match');
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      await axios.post('/api/auth/register', { username, email, password });
+      const loginResponse = await axios.post('/api/auth/login', { email, password });
+      localStorage.setItem('token', loginResponse.data.token);
+      setIsAuthenticated(true);
+      navigate('/chat');
+    } catch (err: any) {
+      setError(err.response?.data?.error || 'Registration failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center">
+      <div className="bg-white rounded-lg shadow-xl p-8 w-full max-w-md">
+        <h1 className="text-3xl font-bold text-center mb-6 text-gray-800">KoulavenderAI</h1>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-2">Username</label>
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="username"
+              required
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-2">Email</label>
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="your@email.com"
+              required
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-2">Password</label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="••••••••"
+              required
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-2">Confirm Password</label>
+            <input
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="••••••••"
+              required
+            />
+          </div>
+
+          {error && <div className="text-red-500 text-sm">{error}</div>}
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 rounded-lg transition disabled:opacity-50"
+          >
+            {loading ? 'Registering...' : 'Register'}
+          </button>
+        </form>
+
+        <p className="text-center mt-4 text-gray-600">
+          Already have an account?{' '}
+          <Link to="/login" className="text-blue-500 hover:underline">
+            Login
+          </Link>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+export default Register;
+`;
+
+/**
+ * client/src/pages/Chat.tsx
+ */
+const CHAT_PAGE = `
+import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+import axios from 'axios';
+import Sidebar from '../components/Sidebar';
+import ChatMessage from '../components/ChatMessage';
+import ChatInput from '../components/ChatInput';
+
+interface ChatProps {
+  setIsAuthenticated: (value: boolean) => void;
+}
+
+interface Conversation {
+  id: string;
+  title: string;
+  user_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface Message {
+  id: string;
+  conversation_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  created_at: string;
+}
+
+function Chat({ setIsAuthenticated }: ChatProps) {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [loading, setLoading] = useState(false);
+  const navigate = useNavigate();
+
+  const token = localStorage.getItem('token');
+  const headers = { Authorization: \`Bearer \${token}\` };
+
+  useEffect(() => {
+    fetchConversations();
+  }, []);
+
+  useEffect(() => {
+    if (currentConversationId) {
+      fetchMessages(currentConversationId);
+    }
+  }, [currentConversationId]);
+
+  const fetchConversations = async () => {
+    try {
+      const response = await axios.get('/api/chat/conversations', { headers });
+      setConversations(response.data);
+      if (response.data.length > 0 && !currentConversationId) {
+        setCurrentConversationId(response.data[0].id);
+      }
+    } catch (error) {
+      console.error('Failed to fetch conversations:', error);
+    }
+  };
+
+  const fetchMessages = async (conversationId: string) => {
+    try {
+      const response = await axios.get(\`/api/chat/conversations/\${conversationId}\`, { headers });
+      setMessages(response.data);
+    } catch (error) {
+      console.error('Failed to fetch messages:', error);
+    }
+  };
+
+  const handleCreateConversation = async () => {
+    try {
+      const response = await axios.post(
+        '/api/chat/conversations',
+        { title: 'New Conversation' },
+        { headers }
+      );
+      setConversations([response.data, ...conversations]);
+      setCurrentConversationId(response.data.id);
+      setMessages([]);
+    } catch (error) {
+      console.error('Failed to create conversation:', error);
+    }
+  };
+
+  const handleSendMessage = async (message: string) => {
+    if (!currentConversationId) return;
+
+    setLoading(true);
+    try {
+      const response = await axios.post(
+        '/api/chat/send',
+        { conversationId: currentConversationId, message },
+        { headers }
+      );
+
+      setMessages([
+        ...messages,
+        { ...response.data.userMessage, conversation_id: currentConversationId, created_at: new Date().toISOString() },
+        { ...response.data.assistantMessage, conversation_id: currentConversationId, created_at: new Date().toISOString() },
+      ]);
+    } catch (error) {
+      console.error('Failed to send message:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('token');
+    setIsAuthenticated(false);
+    navigate('/login');
+  };
+
+  return (
+    <div className="flex h-screen bg-gray-100">
+      <Sidebar
+        conversations={conversations}
+        currentConversationId={currentConversationId}
+        onSelectConversation={setCurrentConversationId}
+        onCreateConversation={handleCreateConversation}
+        onLogout={handleLogout}
+      />
+
+      <div className="flex-1 flex flex-col">
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {messages.length === 0 ? (
+            <div className="flex items-center justify-center h-full text-gray-500">
+              <p>Start a conversation...</p>
+            </div>
+          ) : (
+            messages.map((msg) => <ChatMessage key={msg.id} message={msg} />)
+          )}
+        </div>
+
+        <ChatInput onSendMessage={handleSendMessage} disabled={loading || !currentConversationId} />
+      </div>
+    </div>
+  );
+}
+
+export default Chat;
+`;
+
+/**
+ * client/src/components/ChatMessage.tsx
+ */
+const CHAT_MESSAGE = `
+interface ChatMessageProps {
+  message: {
+    id: string;
+    role: 'user' | 'assistant';
+    content: string;
+  };
+}
+
+function ChatMessage({ message }: ChatMessageProps) {
+  const isUser = message.role === 'user';
+
+  return (
+    <div className={\`flex \${isUser ? 'justify-end' : 'justify-start'}\`}>
+      <div
+        className={\`max-w-xs lg:max-w-md xl:max-w-lg px-4 py-2 rounded-lg \${
+          isUser ? 'bg-blue-500 text-white' : 'bg-gray-300 text-gray-900'
+        }\`}
+      >
+        <p className="break-words">{message.content}</p>
+      </div>
+    </div>
+  );
+}
+
+export default ChatMessage;
+`;
+
+/**
+ * client/src/components/ChatInput.tsx
+ */
+const CHAT_INPUT = `
+import { useState } from 'react';
+
+interface ChatInputProps {
+  onSendMessage: (message: string) => void;
+  disabled: boolean;
+}
+
+function ChatInput({ onSendMessage, disabled }: ChatInputProps) {
+  const [input, setInput] = useState('');
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (input.trim()) {
+      onSendMessage(input);
+      setInput('');
+    }
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="p-4 bg-white border-t border-gray-300">
+      <div className="flex gap-2">
+        <input
+          type="text"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder="Type your message..."
+          disabled={disabled}
+          className="flex-1 px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+        />
+        <button
+          type="submit"
+          disabled={disabled}
+          className="bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg transition disabled:opacity-50"
+        >
+          Send
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export default ChatInput;
+`;
+
+/**
+ * client/src/components/Sidebar.tsx
+ */
+const SIDEBAR = `
+interface SidebarProps {
+  conversations: Array<{ id: string; title: string }> | any[];
+  currentConversationId: string | null;
+  onSelectConversation: (id: string) => void;
+  onCreateConversation: () => void;
+  onLogout: () => void;
+}
+
+function Sidebar({
+  conversations,
+  currentConversationId,
+  onSelectConversation,
+  onCreateConversation,
+  onLogout,
+}: SidebarProps) {
+  return (
+    <div className="w-64 bg-gray-800 text-white flex flex-col h-screen">
+      <div className="p-4 border-b border-gray-700">
+        <h1 className="text-xl font-bold">KoulavenderAI</h1>
+      </div>
+
+      <button
+        onClick={onCreateConversation}
+        className="m-4 bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-lg transition"
+      >
+        + New Chat
+      </button>
+
+      <div className="flex-1 overflow-y-auto">
+        {conversations.map((conv: any) => (
+          <div
+            key={conv.id}
+            onClick={() => onSelectConversation(conv.id)}
+            className={\`px-4 py-3 cursor-pointer transition \${
+              currentConversationId === conv.id
+                ? 'bg-gray-700 border-l-4 border-blue-500'
+                : 'hover:bg-gray-700'
+            }\`}
+          >
+            <p className="text-sm truncate">{conv.title}</p>
+          </div>
+        ))}
+      </div>
+
+      <button
+        onClick={onLogout}
+        className="m-4 bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-lg transition w-full"
+      >
+        Logout
+      </button>
+    </div>
+  );
+}
+
+export default Sidebar;
+`;
+
+// ============================================================================
+// PART 10: ROOT CONFIGURATION
+// ============================================================================
+
+/**
+ * Root package.json
+ */
+const ROOT_PACKAGE_JSON = {
+  name: "koulavenderai",
+  version: "1.0.0",
+  description: "AI Chat Application",
+  scripts: {
+    dev: 'concurrently "npm --prefix server run dev" "npm --prefix client run dev"',
+    build: "npm --prefix server run build && npm --prefix client run build",
+    start: "npm --prefix server start",
+  },
+  devDependencies: {
+    concurrently: "^8.2.0",
+  },
+};
+
+/**
+ * .gitignore
+ */
+const GITIGNORE = `
+# Dependencies
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Build outputs
+dist/
+build/
+.next/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Database
+*.db
+*.sqlite
+
+# Logs
+logs/
+*.log
+`;
+
+/**
+ * README.md
+ */
+const README = `
+# KoulavenderAI - AI Chat Application
+
+A modern AI chat application similar to ChatGPT and Google Gemini, built with React and Node.js.
+
+## 🎯 Features
+
+✅ User authentication with JWT
+✅ Real-time chat with OpenAI API
+✅ Conversation history management
+✅ Beautiful responsive UI
+✅ TypeScript for type safety
+✅ SQLite database
+✅ Easy deployment
+
+## 🛠 Tech Stack
+
+**Backend:**
+- Node.js + Express
+- TypeScript
+- SQLite
+- OpenAI API
+
+**Frontend:**
+- React 18
+- TypeScript
+- Tailwind CSS
+- Vite
+- Axios
+
+## 🚀 Quick Start
+
+### Prerequisites
+- Node.js 16+
+- npm or yarn
+- OpenAI API key
+
+### Installation
+
+1. Clone the repository
+\`\`\`bash
+git clone https://github.com/Kondo/koulavenderai.git
+cd koulavenderai
+\`\`\`
+
+2. Get OpenAI API Key
+   - Go to https://platform.openai.com
+   - Create an API key
+
+3. Setup Backend
+\`\`\`bash
+cd server
+npm install
+# Create .env file with your OpenAI API key and JWT secret
+echo 'OPENAI_API_KEY=your_key_here' > .env
+echo 'JWT_SECRET=your_random_secret' >> .env
+echo 'PORT=5000' >> .env
+echo 'NODE_ENV=development' >> .env
+\`\`\`
+
+4. Setup Frontend
+\`\`\`bash
+cd ../client
+npm install
+# Create .env file
+echo 'VITE_API_URL=http://localhost:5000/api' > .env
+\`\`\`
+
+5. Run the Application
+\`\`\`bash
+# From root directory
+npm run dev
+\`\`\`
+
+Access the app at http://localhost:5173
+
+## 📁 Project Structure
+
+\`\`\`
+koulavenderai/
+├── server/              # Backend API
+│   ├── src/
+│   │   ├── controllers/ # Business logic
+│   │   ├── routes/      # API endpoints
+│   │   ├── services/    # OpenAI & Database
+│   │   ├── middleware/  # Authentication
+│   │   ├── types.ts     # TypeScript types
+│   │   └── index.ts     # Server entry point
+│   └── package.json
+├── client/              # React frontend
+│   ├── src/
+│   │   ├── pages/       # Login, Register, Chat pages
+│   │   ├── components/  # Reusable components
+│   │   ├── App.tsx      # Main component
+│   │   └── main.tsx     # React entry point
+│   └── package.json
+├── package.json         # Root package.json
+└── README.md
+\`\`\`
+
+## 🔌 API Endpoints
+
+### Authentication
+- \`POST /api/auth/register\` - Register new user
+- \`POST /api/auth/login\` - Login user
+
+### Chat (Requires Authentication)
+- \`GET /api/chat/conversations\` - Get all conversations
+- \`POST /api/chat/conversations\` - Create new conversation
+- \`POST /api/chat/send\` - Send message to AI
+- \`GET /api/chat/conversations/:id\` - Get conversation details
+
+## ⚙️ Configuration
+
+**server/.env:**
+\`\`\`
+OPENAI_API_KEY=your_api_key_here
+JWT_SECRET=your_random_secret
+PORT=5000
+NODE_ENV=development
+\`\`\`
+
+**client/.env:**
+\`\`\`
+VITE_API_URL=http://localhost:5000/api
+\`\`\`
+
+## 🚀 Deployment
+
+### Frontend (Vercel)
+\`\`\`bash
+cd client
+npm run build
+# Deploy dist folder to Vercel
+\`\`\`
+
+### Backend (Railway/Heroku)
+\`\`\`bash
+npm run build
+npm start
+# Set environment variables on platform
+\`\`\`
+
+## 📝 License
+
+MIT
+
+## 🆘 Support
+
+For issues and questions, please open a GitHub issue.
+`;
+
+/**
+ * SETUP.md
+ */
+const SETUP = `
+# KoulavenderAI - Complete Setup Guide
+
+## 🎯 Step-by-Step Setup Instructions
+
+### Step 1: Prerequisites
+- Node.js 16+ installed
+- npm or yarn
+- OpenAI account with API access
+
+### Step 2: Get OpenAI API Key
+1. Go to https://platform.openai.com
+2. Click on API keys
+3. Create a new secret key
+4. Copy and save it securely
+
+### Step 3: Backend Setup
+
+\`\`\`bash
+cd server
+npm install
+\`\`\`
+
+Create \`.env\` file:
+\`\`\`
+OPENAI_API_KEY=sk-your_actual_key_here
+JWT_SECRET=your_random_secret_key_12345
+PORT=5000
+NODE_ENV=development
+\`\`\`
+
+### Step 4: Frontend Setup
+
+\`\`\`bash
+cd ../client
+npm install
+\`\`\`
+
+Create \`.env\` file:
+\`\`\`
+VITE_API_URL=http://localhost:5000/api
+\`\`\`
+
+### Step 5: Run the Application
+
+From root directory:
+\`\`\`bash
+npm run dev
+\`\`\`
+
+### Step 6: Access the Application
+- Frontend: http://localhost:5173
+- Backend: http://localhost:5000
+- API: http://localhost:5000/api
+
+### Step 7: Create Account
+1. Open http://localhost:5173
+2. Click "Register"
+3. Create a new account
+4. Start chatting!
+
+## 🐛 Troubleshooting
+
+### Port Already in Use
+\`\`\`bash
+# Change PORT in server/.env
+PORT=5001
+\`\`\`
+
+### API Key Issues
+- Verify your OpenAI API key is correct
+- Check that your account has available credits
+- Restart server after changing .env
+
+### Database Issues
+\`\`\`bash
+# Delete database and restart
+rm server/data/chat.db
+npm run dev
+\`\`\`
+
+### CORS Errors
+- Backend CORS is enabled for all origins
+- Make sure frontend .env has correct VITE_API_URL
+
+## 📚 Next Steps
+- Customize the UI
+- Add more features
+- Deploy to production
+- Integrate with other LLMs
+`;
+
+// ============================================================================
+// PART 11: SUMMARY & EXPORT
+// ============================================================================
+
+const COMPLETE_APPLICATION = {
+  // Backend Configuration
+  server: {
+    "package.json": SERVER_PACKAGE_JSON,
+    "tsconfig.json": SERVER_TSCONFIG,
+    ".env.example": SERVER_ENV_EXAMPLE,
+  },
+
+  // Frontend Configuration
+  client: {
+    "package.json": CLIENT_PACKAGE_JSON,
+    "tsconfig.json": CLIENT_TSCONFIG,
+    "vite.config.ts": VITE_CONFIG,
+    "tailwind.config.js": TAILWIND_CONFIG,
+    "postcss.config.js": POSTCSS_CONFIG,
+    "index.html": INDEX_HTML,
+    ".env.example": CLIENT_ENV_EXAMPLE,
+  },
+
+  // Root Configuration
+  root: {
+    "package.json": ROOT_PACKAGE_JSON,
+    ".gitignore": GITIGNORE,
+    "README.md": README,
+    "SETUP.md": SETUP,
+  },
+
+  // Frontend Source
+  frontend_pages: {
+    "App.tsx": APP_TSX,
+    "Login.tsx": LOGIN_PAGE,
+    "Register.tsx": REGISTER_PAGE,
+    "Chat.tsx": CHAT_PAGE,
+  },
+
+  frontend_components: {
+    "ChatMessage.tsx": CHAT_MESSAGE,
+    "ChatInput.tsx": CHAT_INPUT,
+    "Sidebar.tsx": SIDEBAR,
+  },
+
+  frontend_entry: {
+    "main.tsx": MAIN_TSX,
+    "index.css": INDEX_CSS,
+  },
+};
+
+// ============================================================================
+// DEPLOYMENT INSTRUCTIONS
+// ============================================================================
+
+const DEPLOYMENT_GUIDE = `
+# 🚀 KOULAVENDERAI - COMPLETE DEPLOYMENT GUIDE
+
+## Installation Structure
+
+koulavenderai/
+├── server/
+│   ├── src/
+│   │   ├── index.ts (main server file)
+│   │   ├── types.ts (TypeScript types)
+│   │   ├── controllers/
+│   │   │   ├── authController.ts
+│   │   │   └── chatController.ts
+│   │   ├── routes/
+│   │   │   ├── auth.ts
+│   │   │   └── chat.ts
+│   │   ├── services/
+│   │   │   ├── database.ts
+│   │   │   └── openai.ts
+│   │   └── middleware/
+│   │       └── auth.ts
+│   ├── data/ (created automatically)
+│   ├── package.json
+│   ├── tsconfig.json
+│   └── .env
+├── client/
+│   ├── src/
+│   │   ├── main.tsx
+│   │   ├── index.css
+│   │   ├── App.tsx
+│   │   ├── pages/
+│   │   │   ├── Login.tsx
+│   │   │   ├── Register.tsx
+│   │   │   └── Chat.tsx
+│   │   └── components/
+│   │       ├── ChatMessage.tsx
+│   │       ├── ChatInput.tsx
+│   │       └── Sidebar.tsx
+│   ├── index.html
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── vite.config.ts
+│   ├── tailwind.config.js
+│   ├── postcss.config.js
+│   └── .env
+└── package.json
+
+## Quick Start (Development)
+
+1. Create GitHub repository "koulavenderai"
+2. Clone the repository
+3. Create folder structure as shown above
+4. Copy all files to respective locations
+5. Run: npm install (in root, server, and client)
+6. Create .env files in server and client
+7. Run: npm run dev
+
+## Features Included
+
+✅ User Authentication (JWT)
+✅ Secure Password Hashing (bcrypt)
+✅ SQLite Database
+✅ OpenAI API Integration
+✅ Real-time Chat
+✅ Conversation History
+✅ Responsive UI (Tailwind CSS)
+✅ TypeScript Type Safety
+✅ CORS Support
+✅ Error Handling
+
+## API Endpoints
+
+POST /api/auth/register - Create new user
+POST /api/auth/login - User login
+GET /api/chat/conversations - Get all chats
+POST /api/chat/conversations - Create new chat
+POST /api/chat/send - Send message
+GET /api/chat/conversations/:id - Get specific chat
+
+## Environment Variables Required
+
+SERVER:
+- OPENAI_API_KEY (from https://platform.openai.com)
+- JWT_SECRET (any random string)
+- PORT (default: 5000)
+- NODE_ENV (development/production)
+
+CLIENT:
+- VITE_API_URL (http://localhost:5000/api)
+
+## Production Deployment
+
+Frontend (Vercel):
+- npm run build
+- Deploy dist folder
+
+Backend (Railway/Heroku):
+- Set environment variables
+- npm run build && npm start
+
+## Support
+
+For questions or issues, refer to README.md and SETUP.md files.
+`;
+
+export {
+  COMPLETE_APPLICATION,
+  DEPLOYMENT_GUIDE,
+  SERVER_PACKAGE_JSON,
+  CLIENT_PACKAGE_JSON,
+  ROOT_PACKAGE_JSON,
+};
